@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import websockets
 
+from cdp_use.transport import Transport, WebSocketTransport
+
 if TYPE_CHECKING:
     from cdp_use.cdp.library import CDPLibrary
     from cdp_use.cdp.registration_library import CDPRegistrationLibrary
@@ -229,18 +231,26 @@ ws_logger.addFilter(WebSocketLogFilter())
 class CDPClient:
     def __init__(
         self,
-        url: str,
+        url: Optional[str] = None,
         additional_headers: Optional[Dict[str, str]] = None,
         max_ws_frame_size: int = 100 * 1024 * 1024,  # Default 100MB
+        transport: Optional[Transport] = None,
     ):
-        self.url = url
-        self.additional_headers = additional_headers
-        self.max_ws_frame_size = max_ws_frame_size
-        self.ws: Optional[websockets.ClientConnection] = None
+        if transport is not None:
+            self._transport = transport
+        elif url is not None:
+            self._transport = WebSocketTransport(
+                url=url,
+                additional_headers=additional_headers,
+                max_size=max_ws_frame_size,
+            )
+        else:
+            raise ValueError("Either 'url' or 'transport' must be provided")
+
+        self.url = url or ""
         self.msg_id: int = 0
         self.pending_requests: Dict[int, asyncio.Future] = {}
         self._message_handler_task = None
-        # self.event_handlers: Dict[str, Callable] = {}
 
         # Initialize the type-safe CDP library
         from cdp_use.cdp.library import CDPLibrary
@@ -267,23 +277,16 @@ class CDPClient:
     #     self.event_handlers[method] = handler
 
     async def start(self):
-        """Start the WebSocket connection and message handler task"""
-        if self.ws is not None:
+        """Start the transport connection and message handler task"""
+        if self._message_handler_task is not None:
             raise RuntimeError("Client is already started")
 
-        logger.info(
-            f"Connecting to {self.url} (max frame size: {self.max_ws_frame_size / 1024 / 1024:.0f}MB)"
-        )
-        connect_kwargs = {
-            "max_size": self.max_ws_frame_size,
-        }
-        if self.additional_headers:
-            connect_kwargs["additional_headers"] = self.additional_headers
-        self.ws = await websockets.connect(self.url, **connect_kwargs)
+        logger.info(f"Connecting via {self._transport.__class__.__name__}")
+        await self._transport.connect()
         self._message_handler_task = asyncio.create_task(self._handle_messages())
 
     async def stop(self):
-        """Stop the message handler and close the WebSocket connection"""
+        """Stop the message handler and close the transport connection"""
         # Cancel the message handler task
         if self._message_handler_task:
             self._message_handler_task.cancel()
@@ -299,19 +302,14 @@ class CDPClient:
                 future.set_exception(ConnectionError("Client is stopping"))
         self.pending_requests.clear()
 
-        # Close the websocket connection
-        if self.ws:
-            await self.ws.close()
-            self.ws = None
+        # Close the transport connection
+        await self._transport.close()
 
     async def _handle_messages(self):
         """Continuously handle incoming messages"""
         try:
             while True:
-                if not self.ws:
-                    break
-
-                raw = await self.ws.recv()
+                raw = await self._transport.recv()
                 data = json.loads(raw)
 
                 # Handle response messages (with id)
@@ -337,30 +335,33 @@ class CDPClient:
                     params = data.get("params", {})
                     session_id = data.get("sessionId")
 
-                    # logger.debug(f"Received event: {method} (session: {session_id})")
-
                     # Call registered event handler if available
                     handled = await self._event_registry.handle_event(
                         method, params, session_id
                     )
                     if not handled:
-                        # logger.debug(f"No handler registered for event: {method}")
                         pass
 
                 # Handle unexpected messages
                 else:
                     logger.warning(f"Received unexpected message: {data}")
 
-        except websockets.exceptions.ConnectionClosed as e:
-            logger.debug(f"WebSocket connection closed: {e}")
-            # Connection closed, resolve all pending futures with an exception
+        except asyncio.CancelledError:
+            raise
+        except (websockets.ConnectionClosed, ConnectionError) as e:
+            logger.debug(f"Transport connection closed: {e}")
             for future in self.pending_requests.values():
                 if not future.done():
-                    future.set_exception(ConnectionError("WebSocket connection closed"))
+                    future.set_exception(ConnectionError("Transport connection closed"))
+            self.pending_requests.clear()
+        except (asyncio.IncompleteReadError, EOFError, ValueError):
+            logger.debug("Pipe transport: incomplete read (Chrome closed pipe)")
+            for future in self.pending_requests.values():
+                if not future.done():
+                    future.set_exception(ConnectionError("Pipe closed"))
             self.pending_requests.clear()
         except Exception as e:
             logger.error(f"Error in message handler: {e}")
-            # Handle other exceptions
             for future in self.pending_requests.values():
                 if not future.done():
                     future.set_exception(e)
@@ -372,7 +373,7 @@ class CDPClient:
         params: Optional[Any] = None,
         session_id: Optional[str] = None,
     ) -> dict[str, Any]:
-        if not self.ws:
+        if self._message_handler_task is None:
             raise RuntimeError(
                 "Client is not started. Call start() first or use as async context manager."
             )
@@ -391,8 +392,7 @@ class CDPClient:
         future = asyncio.Future()
         self.pending_requests[self.msg_id] = future
 
-        # logger.debug(f"Sending: {method} (id: {self.msg_id}, session: {session_id})")
-        await self.ws.send(json.dumps(msg))
+        await self._transport.send(json.dumps(msg))
 
         # Wait for the response
         return await future

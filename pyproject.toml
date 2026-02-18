@@ -17,7 +17,13 @@ build-backend = "hatchling.build"
 dev = [
     "build>=1.2.2.post1",
     "ruff>=0.12.2",
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "pytest-timeout>=2.2",
 ]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
 
 [tool.hatch.build]
 include = [
